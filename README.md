@@ -5,10 +5,11 @@ Mon mémo de pipeline : comment le code va d'une branche de travail jusqu'à la 
 C'est la **référence**. Un projet qui livre autrement s'aligne sur ce document. Un agent IA qui met en place
 ou corrige la CI/CD d'un de mes projets part d'ici (voir [Pour un agent IA](#pour-un-agent-ia)).
 
-Ce dépôt décrit la méthode, il ne contient pas de code à appeler. L'implémentation la plus avancée est
-dans [`abnd-corp/gouvernance`](https://github.com/abnd-corp/gouvernance) (`scripts/images.sh` et ses workflows).
-`gouvernance` couvre tout le fonctionnement de l'organisation (charte, PR, issues) ; `bam` ne parle que de la
-pipeline, et c'est `bam` qui fait foi sur ce sujet.
+Ce dépôt décrit la méthode, il ne contient pas de code à appeler. L'implémentation la plus avancée de la partie
+images est dans [`abnd-corp/gouvernance`](https://github.com/abnd-corp/gouvernance), mais seulement dans une PR
+pas encore fusionnée (voir [Où en sont les projets](#où-en-sont-les-projets)). `gouvernance` couvre tout le
+fonctionnement de l'organisation (charte, PR, issues) ; `bam` ne parle que de la pipeline, et c'est `bam` qui fait
+foi sur ce sujet.
 
 ## En une phrase
 
@@ -35,9 +36,13 @@ sans jamais la reconstruire.** Ce qui a été validé en recette est donc, au bi
 Rien d'autre n'est accepté : pas de push direct sur les trois branches, pas de PR d'une branche enfant vers
 `staging` ou `main`, pas de PR de `dev` vers `main`.
 
-**Pourquoi un merge commit pour les promotions.** Un squash créerait sur `staging` un commit qui n'existe pas
-dans `dev`. À la promotion suivante, `staging` aurait l'air « en avance » sur `dev`, et le contrôle de
-promotion échouerait.
+**Pourquoi un merge commit pour les promotions.** Le contrôle de promotion vérifie que la cible ne contient
+aucun commit absent de la source, en ignorant les merge commits des promotions précédentes. Un squash créerait
+sur `staging` un commit ordinaire qui n'existe pas dans `dev` : à la promotion suivante, `staging` aurait l'air
+« en avance » sur `dev`, et le contrôle échouerait.
+
+**Dependabot** ouvre ses PR vers la branche par défaut : il faut lui indiquer `target-branch: dev` dans
+`.github/dependabot.yml`, sinon ses PR visent `main` et sont refusées.
 
 ## Le parcours
 
@@ -68,8 +73,8 @@ flowchart LR
   son image existante.
 - On publie le **manifeste** du commit (voir plus bas) et on pose le tag `dev`.
 - Une image qui ne porte que `c-…` est **non promue** : personne ne l'a encore validée.
-- Si le projet a un environnement de développement déployé, il suit `dev`, avec la même vérification de
-  déploiement qu'en recette.
+- Si le projet a un environnement de développement déployé, il est déployé et vérifié comme la recette
+  (étapes 4 et 5 ci-dessous).
 
 ### 3. Fusion dans `staging` : on promeut, on déploie, on vérifie, on tague
 
@@ -82,13 +87,29 @@ flowchart LR
    ou si le build a échoué, la promotion **échoue**. On ne reconstruit jamais ici.
 4. **Déploiement** de ces images sur la recette, par digest (voir [Déployer et vérifier](#déployer-et-vérifier)).
 5. **Vérification** que la recette tourne bien la version attendue.
-6. **Tag `staging`** sur les images et sur le manifeste : c'est la trace de ce qui est validé en recette.
+6. **Tests de recette** contre l'environnement déployé : tests de bout en bout s'il y en a, sinon un parcours
+   minimal (la page d'accueil répond, on se connecte, l'action principale marche).
+7. **Tag `staging`** sur les images et sur le manifeste : c'est la trace de ce qui est validé en recette.
+
+**Une seule promotion à la fois par environnement** : une promotion qui arrive pendant qu'une autre tourne
+attend la fin de la première, sans l'annuler (`concurrency` avec `cancel-in-progress: false`).
+
+### Le feu vert de la recette
+
+On n'ouvre la PR `staging` → `main` que si :
+
+- la dernière promotion de `staging` est verte (déploiement, vérification, tests de recette) ;
+- ce qui a changé a été essayé à la main en recette, quand un test automatique ne le couvre pas.
+
+La PR vers `main` vérifie le premier point toute seule : le manifeste `staging` doit être celui du code proposé.
+Le second point est une décision humaine, prise dans la PR.
 
 ### 4. Fusion dans `main` : même chose, avec l'image de recette
 
-Même enchaînement, avec deux différences :
+Même enchaînement, avec trois différences :
 
 - la source doit être `staging`, et `main` ne contient aucun commit absent de `staging` ;
+- le code proposé doit porter le tag `staging` : sinon, il n'a pas été validé en recette et la PR est refusée ;
 - le code de `main` est celui de `staging`, donc les empreintes retrouvent **les images promues en recette**,
   et pas une image non promue. C'est tout l'intérêt de la méthode.
 
@@ -165,9 +186,16 @@ on pose le tag, on vérifie, et en cas d'échec on remet le tag sur l'ancien man
 
 ## Hotfix
 
-**Pas d'exception au chemin** : `fix/<erreur>` depuis `dev`, puis `dev` → `staging` → `main`, en fusionnant
-chaque marche dès qu'elle est verte. Une correction poussée ailleurs n'aurait pas d'image construite, et la
-promotion la refuserait : c'est voulu.
+**Pas d'exception au chemin, et pas d'exception aux tests.** Un correctif urgent suit exactement le même
+parcours qu'une fonctionnalité, simplement sans attendre entre les marches :
+
+1. `fix/<erreur>` depuis `dev` ; la PR passe le lint et les tests ; fusion dans `dev`, build.
+2. PR `dev` → `staging` : déploiement, vérification, tests de recette, et on essaie le correctif à la main.
+3. Feu vert de la recette, puis PR `staging` → `main`.
+
+Ce qui va plus vite, c'est qu'on enchaîne les marches au lieu d'attendre la prochaine livraison. Rien n'est
+sauté. Une correction poussée ailleurs n'aurait pas d'image construite, et la promotion la refuserait : c'est
+voulu.
 
 Il en découle une règle : **`dev` doit pouvoir partir en production à tout moment.** Une fonctionnalité pas
 finie reste sur sa branche, ou est fusionnée désactivée (option de configuration). Sinon, un hotfix
@@ -192,8 +220,10 @@ embarquerait avec lui du travail qui n'est pas prêt.
 - [ ] `.github/images/services.json` : pour chaque service, son image, son Dockerfile et ses sources.
 - [ ] La CI de PR : lint et tests des services impactés.
 - [ ] Le build à la fusion dans `dev` (empreinte, image `c-…`, manifeste, tag `dev`).
+- [ ] `.github/dependabot.yml` avec `target-branch: dev`.
 - [ ] La promotion à la fusion dans `staging` et `main` : sélection par empreinte, déploiement par digest,
-      vérification, tag.
+      vérification, tests de recette (sur `staging`), tag, une seule promotion à la fois.
+- [ ] Le contrôle sur la PR vers `main` : le code proposé porte le tag `staging`.
 - [ ] La pose de version `vX.Y.Z` avec release et manifeste.
 - [ ] Le workflow manuel de retour arrière.
 - [ ] Le nettoyage hebdomadaire des images non promues.
@@ -220,6 +250,11 @@ Si on t'a demandé d'appliquer cette pipeline à un projet :
 
 | Projet | État |
 |---|---|
-| `abnd-corp/gouvernance` | Implémentation la plus avancée : empreinte par service, manifeste, tags d'étape, nettoyage, contrôle de source. Manque : les préfixes `fix/…` et autres vers `dev` (seuls `feature/*` et `dependabot/*` passent), le déploiement par digest, la vérification de déploiement et le retour arrière. |
+État au 29/11/2026.
+
+| Projet | État |
+|---|---|
+| `abnd-corp/gouvernance` | Sur `main` : le contrôle de branche source (`branche-source.yml`), mais il n'accepte vers `dev` que `feature/*` et `dependabot/*`, donc `fix/…` est refusé. La partie images (empreinte par service, manifeste, tags d'étape, nettoyage) existe seulement dans la PR #57, **pas encore fusionnée**. Nulle part : déploiement par digest, vérification, tests de recette, feu vert vers `main`, retour arrière. |
+| Dépôts de `abnd-corp` | Les 16 dépôts de projet ont les trois branches et appellent le contrôle de branche source. **Aucun** ne suit la partie images. Abatelier construit encore à la fusion dans `main` (ancien `publier-image.yml`), donc l'inverse de cette méthode. |
 | `duck` | À aligner : utilise `latest`, reconstruit tous les services à chaque fusion, pas de manifeste, pas de nettoyage, pas de vérification. Le principe (build sur `dev`, promotion par empreinte du code) est déjà bon. |
 | `traintracks` | Origine du modèle, avec ses propres workflows. Doit passer aux workflows partagés. |
