@@ -1,4 +1,4 @@
-# oleoduc
+# bam
 
 Dépôt de référence de ma méthode de travail et de ma pipeline (CI/CD).
 
