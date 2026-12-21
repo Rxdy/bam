@@ -6,15 +6,15 @@ projets part d'ici et reproduit ce document à l'identique.
 ## Le principe
 
 - **CI = `dev`.** On vérifie le code (lint, tests) avant la fusion, puis on construit les images **une seule fois**.
-- **CD = `staging` puis `main`.** On ne construit plus rien : on déploie les images déjà construites, on vérifie
+- **CD = `main`.** On ne construit plus rien : on déploie les images déjà construites, on vérifie
   qu'elles tournent, puis on les marque.
-- Ce qui part en production est donc, au bit près, ce qui a été validé en recette.
+- Ce qui part en production est donc, au bit près, ce que la CI a construit et testé sur `dev`.
+- Pas de branche de recette : la décision d'aller en production se prend dans la PR `dev` → `main`.
 
 ```mermaid
 flowchart LR
   E["feature/* · fix/* · …"] -- "PR : lint + tests" --> D["dev<br>CI : build"]
-  D -- PR --> S["staging<br>CD : recette"]
-  S -- "PR + feu vert" --> M["main<br>CD : production"]
+  D -- "PR + feu vert" --> M["main<br>CD : production"]
 ```
 
 ## Les branches
@@ -22,13 +22,12 @@ flowchart LR
 | Branche | Rôle | Reçoit seulement | Fusion |
 |---|---|---|---|
 | `dev` | intégration (CI) | des branches enfants | squash |
-| `staging` | recette (CD) | `dev` | merge commit |
-| `main` | production (CD) | `staging` | merge commit |
+| `main` | production (CD) | `dev` | merge commit |
 
 Branches enfants, créées depuis `dev`, supprimées après fusion : `feature/…`, `fix/…`, `refactor/…`, `test/…`,
 `docs/…`, `ci/…`, `chore/…`, et `dependabot/…`.
 
-Aucun push direct sur les trois branches. Les promotions se font en merge commit : un squash créerait sur la
+Aucun push direct sur `dev` ni sur `main`. Les promotions se font en merge commit : un squash créerait sur la
 cible un commit absent de la source, et la promotion suivante serait refusée.
 
 ## CI : jusqu'à `dev`
@@ -48,26 +47,24 @@ cible un commit absent de la source, et la promotion suivante serait refusée.
 
 À ce stade, l'image est **non promue** : construite, mais validée nulle part.
 
-## CD : `staging` puis `main`
+## CD : `main`
 
-Le même workflow sert pour les deux environnements, une promotion à la fois par environnement (les suivantes
-attendent, sans annuler celle en cours).
+Une promotion à la fois (les suivantes attendent, sans annuler celle en cours).
 
 | Étape | Ce qui se passe | Si ça échoue |
 |---|---|---|
-| 1. Contrôle de la PR | `staging` ne reçoit que `dev`, `main` que `staging` ; la cible ne contient rien d'absent de la source. Vers `main` : le code proposé porte le tag `staging`. | PR refusée |
+| 1. Contrôle de la PR | `main` ne reçoit que `dev` ; la cible ne contient rien d'absent de la source. Le code proposé porte le tag `dev`, donc ses images existent et ont passé la CI. | PR refusée |
 | 2. Sélection | On recalcule l'empreinte de chaque service : même code, donc **l'image exacte** construite par la CI, jamais « la dernière ». Si son build est en cours, on attend 20 minutes au plus. | Échec, **jamais de reconstruction** |
 | 3. Déploiement | Par digest (`image@sha256:…`) à partir du manifeste, pas par tag. | Retour arrière |
 | 4. Vérification | Chaque service répond sur sa route de santé, avec le commit attendu, dans les 10 minutes. | Retour arrière |
-| 5. Tests de recette (`staging` seulement) | Tests de bout en bout contre l'environnement, ou au minimum un parcours critique. | Retour arrière |
-| 6. Tag | `staging` ou `prod` sur les images et le manifeste : il dit ce qui tourne vraiment. | — |
+| 5. Tag | `prod` sur les images et le manifeste : il dit ce qui tourne vraiment. | — |
 
 **Retour arrière automatique** : on redéploie le manifeste qui portait le tag avant la promotion, le tag ne bouge
 pas, le job est rouge et une alerte part.
 
-**Feu vert vers `main`** : on n'ouvre la PR `staging` → `main` que si la dernière promotion en recette est verte
-et que le changement a été essayé à la main quand aucun test ne le couvre. C'est une décision humaine, prise
-dans la PR.
+**Feu vert vers `main`** : on n'ouvre la PR `dev` → `main` que si la CI de `dev` est verte et que le changement a
+été essayé à la main quand aucun test ne le couvre (les parcours critiques sont des tests de la CI, pas une étape
+de CD). C'est une décision humaine, prise dans la PR.
 
 **Version** : un tag Git `vX.Y.Z` posé sur `main` ajoute le tag `vX.Y.Z` aux images et crée la release GitHub,
 avec le manifeste joint.
@@ -78,16 +75,16 @@ avec le manifeste joint.
 |---|---|---|
 | `c-<empreinte>` | au build | jamais |
 | `dev` | à la fusion dans `dev` | oui |
-| `staging` / `prod` | après un déploiement vérifié | oui |
+| `prod` | après un déploiement vérifié | oui |
 | `vX.Y.Z` | à la pose d'une version | jamais |
 
-**Jamais de `latest`.** Les images **non promues** (sans `dev`, `staging`, `prod` ni version) sont supprimées
+**Jamais de `latest`.** Les images **non promues** (sans `dev`, `prod` ni version) sont supprimées
 au-delà de 14 jours par un nettoyage hebdomadaire. Le premier lancement se fait en essai, il liste sans supprimer.
 
 ## Correctif urgent et retour arrière
 
-- **Un correctif ne va jamais directement en production.** Il suit le même chemin, `fix/…` → `dev` → `staging`
-  → `main`, avec tous les tests. On enchaîne les marches sans attendre : c'est la seule différence.
+- **Un correctif ne va jamais directement en production.** Il suit le même chemin, `fix/…` → `dev` → `main`,
+  avec tous les tests. On enchaîne les marches sans attendre : c'est la seule différence.
 - Conséquence : **`dev` doit pouvoir partir en production à tout moment.** Une fonctionnalité pas finie reste
   sur sa branche ou est fusionnée désactivée.
 - **Retour arrière manuel** : un workflow `workflow_dispatch` redéploie une version précédente (`vX.Y.Z`) et
@@ -96,11 +93,11 @@ au-delà de 14 jours par un nettoyage hebdomadaire. Le premier lancement se fait
 
 ## Ce qu'un projet doit avoir
 
-- [ ] Branches `dev`, `staging`, `main`, et rulesets : PR et contrôles obligatoires, modes de fusion ci-dessus,
+- [ ] Branches `dev` et `main`, et rulesets : PR et contrôles obligatoires, modes de fusion ci-dessus,
       branches fusionnées supprimées.
 - [ ] `.github/images/services.json` : image, Dockerfile et sources de chaque service.
 - [ ] `.github/dependabot.yml` avec `target-branch: dev`.
-- [ ] Workflows : contrôle de PR (source et lint/tests), build sur `dev`, promotion sur `staging` et `main`,
+- [ ] Workflows : contrôle de PR (source et lint/tests), build sur `dev`, promotion sur `main`,
       version, retour arrière, nettoyage.
 - [ ] Une route de santé par service, qui renvoie le commit exécuté.
 - [ ] Ni `latest`, ni secret, ni URL interne dans le dépôt.
@@ -119,7 +116,7 @@ au-delà de 14 jours par un nettoyage hebdomadaire. Le premier lancement se fait
 
 ## Où en sont les projets
 
-État au 29/11/2026.
+État au 29/11/2026, **avant le retrait de `staging` (21/12/2026)** : les mentions de trois branches ci-dessous sont périmées, chaque projet doit retirer `staging`. AbView a déjà migré ; les projets personnels non conformes ont une issue ouverte.
 
 | Projet | État |
 |---|---|
